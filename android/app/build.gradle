@@ -1,88 +1,201 @@
-name: Build Vulkan APK
+apply plugin: "com.android.application"
+apply plugin: "org.jetbrains.kotlin.android"
+apply plugin: "org.jetbrains.kotlin.kapt"
+apply plugin: "com.facebook.react"
 
-on:
-  push:
-    branches:
-      - feat/android-vulkan
-  workflow_dispatch:
+def vulkanExperiment = (project.findProperty('rnllamaVulkan') ?: 'false').toString() == 'true'
+if (vulkanExperiment) {
+    def requestedTasks = gradle.startParameter.taskNames
+    def recoveryProbeBuild = System.getenv('E2E_BUILD') == 'true'
+    def allowedTask = recoveryProbeBuild ? 'assembleE2eDebug' : 'assembleVulkanDebug'
+    if (!requestedTasks || requestedTasks.any { it.tokenize(':').last() != allowedTask }) {
+        throw new GradleException("rnllamaVulkan requires ${allowedTask}; E2E_BUILD=true is only allowed with the isolated E2E debug target")
+    }
+    if (project.findProperty('reactNativeArchitectures')?.toString() != 'arm64-v8a') {
+        throw new GradleException('Vulkan experiment requires -PreactNativeArchitectures=arm64-v8a')
+    }
+}
 
-jobs:
-  build-android:
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+// Google Services plugin (Firebase / App Check for benchmark submissions)
+apply plugin: "com.google.gms.google-services"
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: '.nvmrc'
-          cache: 'yarn'
+/**
+ * React Native Android configuration block.
+ */
+react {
+    autolinkLibrariesWithApp()
+}
 
-      - name: Set up Java 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
+def enableProguardInReleaseBuilds = false
+def jscFlavor = 'io.github.react-native-community:jsc-android:2026004.+'
 
-      - name: Set up Gradle cache
-        uses: gradle/actions/setup-gradle@v6
+android {
+    ndkVersion rootProject.ext.ndkVersion
+    buildToolsVersion rootProject.ext.buildToolsVersion
+    compileSdk rootProject.ext.compileSdkVersion
 
-      - name: Cache node_modules and postinstall patches
-        uses: actions/cache@v4
-        with:
-          path: |
-            node_modules
-            android/.cxx
-            android/app/.cxx
-          key: vulkan-deps-${{ runner.os }}-${{ hashFiles('yarn.lock', 'patches/**', 'android/app/build.gradle') }}
-          restore-keys: |
-            vulkan-deps-${{ runner.os }}-
+    namespace "com.pocketpal"
+    defaultConfig {
+        applicationId "com.pocketpalai"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode 163
+        versionName "1.25.1"
+        buildConfigField "boolean", "EXPERIMENTAL_VULKAN", vulkanExperiment.toString()
+        externalNativeBuild {
+            cmake {
+                arguments "-DPOCKETPAL_VULKAN_DIAGNOSTICS=${vulkanExperiment ? 'ON' : 'OFF'}"
+            }
+        }
+        ndk {
+            if (vulkanExperiment) {
+                abiFilters "arm64-v8a"
+            } else {
+                abiFilters "arm64-v8a", "x86_64"
+            }
+        }
+    }
+    externalNativeBuild {
+        cmake {
+            path file("src/main/jni/CMakeLists.txt")
+        }
+    }
+    signingConfigs {
+        debug {
+            storeFile file('debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+        release {
+            def releaseStorePassword = System.getenv("APP_RELEASE_STORE_PASSWORD")
+            def releaseKeyPassword = System.getenv("APP_RELEASE_KEY_PASSWORD")
 
-      - name: Install Yarn 1
-        run: npm install -g yarn@1.22.22
+            if (releaseStorePassword && releaseKeyPassword) {
+                storeFile file("pocketpal-release-key.keystore")
+                storePassword releaseStorePassword
+                keyAlias "pocketpal_key_alias"
+                keyPassword releaseKeyPassword
+            }
+        }
+    }
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+            buildConfigField "boolean", "USE_DEV_SUPPORT", "true"
+        }
+        release {
+            if (signingConfigs.release.storeFile != null) {
+                signingConfig signingConfigs.release
+            } else {
+                signingConfig signingConfigs.debug
+                println "Warning: Release signing credentials not found, using debug keystore"
+            }
+            minifyEnabled enableProguardInReleaseBuilds
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+            buildConfigField "boolean", "USE_DEV_SUPPORT", "false"
+        }
+        releaseE2e {
+            initWith release
+            debuggable true
+            signingConfig signingConfigs.debug
+            matchingFallbacks = ['release']
+        }
+    }
 
-      - name: Install dependencies
-        run: yarn install --frozen-lockfile
+    testOptions {
+        unitTests.includeAndroidResources = true
+        unitTests.all {
+            systemProperty "robolectric.conscryptMode", "OFF"
+        }
+    }
 
-      - name: Ensure google-services.json for vulkan flavor
-        run: |
-          mkdir -p android/app/src/vulkan
-          if [ ! -f android/app/google-services.json ] && [ ! -f android/app/src/vulkan/google-services.json ]; then
-            cat <<'EOF' > android/app/src/vulkan/google-services.json
-          {
-            "project_info": {
-              "project_number": "000000000000",
-              "project_id": "pocketpal-vulkan-local"
-            },
-            "client": [
-              {
-                "client_info": {
-                  "mobilesdk_app_id": "1:000000000000:android:0000000000000000",
-                  "android_client_info": {
-                    "package_name": "com.pocketpalai.vulkan"
-                  }
-                },
-                "api_key": [
-                  {
-                    "current_key": "AIzaSyDummyKeyForLocalBuildOnly000000"
-                  }
-                ]
-              }
-            ],
-            "configuration_version": "1"
-          }
-          EOF
-          fi
+    flavorDimensions "distribution"
+    productFlavors {
+        if (vulkanExperiment) {
+            vulkan {
+                dimension "distribution"
+                applicationIdSuffix ".vulkan"
+            }
+        }
+        prod {
+            dimension "distribution"
+        }
+        e2e {
+            dimension "distribution"
+            applicationIdSuffix ".e2e"
+        }
+    }
 
-      - name: Build Debug APK with Vulkan
-        working-directory: android
-        run: ./gradlew assembleVulkanDebug -PrnllamaVulkan=true -PreactNativeArchitectures=arm64-v8a --no-daemon --stacktrace
+    variantFilter { variant ->
+        def flavors = variant.flavors*.name
+        def buildType = variant.buildType.name
+        if (flavors.contains('vulkan') && buildType != 'debug') {
+            setIgnore(true)
+        }
+        if (flavors.contains('e2e') && buildType == 'release') {
+            setIgnore(true)
+        }
+        if (flavors.contains('prod') && buildType == 'releaseE2e') {
+            setIgnore(true)
+        }
+    }
+}
 
-      - name: Upload APK artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: pocketpal-vulkan-debug
-          path: android/app/build/outputs/apk/**/*.apk
-          if-no-files-found: warn
+tasks.withType(com.facebook.react.tasks.BundleHermesCTask).configureEach {
+    inputs.property('plusStoreGate', providers.environmentVariable('PLUS_STORE_GATE').orElse(''))
+    inputs.property('e2eBuild', providers.environmentVariable('E2E_BUILD').orElse(''))
+    inputs.property('e2eSkipOnboarding', providers.environmentVariable('E2E_SKIP_ONBOARDING').orElse(''))
+}
+
+dependencies {
+    implementation("com.facebook.react:react-android")
+
+    if (hermesEnabled.toBoolean()) {
+        implementation("com.facebook.react:hermes-android")
+    } else {
+        implementation jscFlavor
+    }
+
+    // Google Services / Firebase dependencies
+    implementation platform('com.google.firebase:firebase-bom:34.4.0')
+    implementation 'com.google.firebase:firebase-appcheck-playintegrity'
+    implementation 'com.google.firebase:firebase-appcheck-debug'
+
+    // Room dependencies for DownloadModule
+    def room_version = "2.8.2"
+    implementation("androidx.room:room-runtime:$room_version")
+    implementation("androidx.room:room-ktx:$room_version")
+    kapt("androidx.room:room-compiler:$room_version")
+    implementation "androidx.work:work-runtime-ktx:2.10.5"
+    implementation "androidx.lifecycle:lifecycle-livedata-ktx:2.9.4"
+    implementation "androidx.concurrent:concurrent-futures-ktx:1.3.0"
+    implementation "androidx.core:core-ktx:1.17.0"
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.16")
+    testImplementation("androidx.test:core-ktx:1.7.0")
+    testImplementation("androidx.room:room-testing:$room_version")
+    testImplementation("androidx.sqlite:sqlite-bundled-jvm:2.6.1")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("androidx.work:work-testing:2.10.5")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+}
+
+configurations.matching {
+    it.name.endsWith('CompileClasspath') || it.name.endsWith('RuntimeClasspath')
+}.configureEach {
+    exclude group: 'androidx.compose.ui'
+    exclude group: 'androidx.compose.runtime'
+}
+
+configurations.matching { it.name.endsWith('RuntimeClasspath') }.configureEach {
+    exclude group: 'org.bouncycastle'
+}
+
+project.ext.vectoricons = [
+    iconFontNames: [ 'MaterialIcons.ttf', 'MaterialCommunityIcons.ttf' ]
+]
+
+apply from: file("../../node_modules/react-native-vector-icons/fonts.gradle")
