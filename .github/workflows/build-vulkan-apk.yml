@@ -27,8 +27,6 @@ jobs:
 
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v6
-        with:
-          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
 
       - name: Cache node_modules and postinstall patches
         uses: actions/cache@v4
@@ -46,6 +44,36 @@ jobs:
 
       - name: Install dependencies
         run: yarn install --frozen-lockfile
+
+      - name: Ensure google-services.json for vulkan flavor
+        run: |
+          mkdir -p android/app/src/vulkan
+          if [ ! -f android/app/google-services.json ] && [ ! -f android/app/src/vulkan/google-services.json ]; then
+            cat <<'EOF' > android/app/src/vulkan/google-services.json
+          {
+            "project_info": {
+              "project_number": "000000000000",
+              "project_id": "pocketpal-vulkan-local"
+            },
+            "client": [
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:000000000000:android:0000000000000000",
+                  "android_client_info": {
+                    "package_name": "com.pocketpalai.vulkan"
+                  }
+                },
+                "api_key": [
+                  {
+                    "current_key": "AIzaSyDummyKeyForLocalBuildOnly000000"
+                  }
+                ]
+              }
+            ],
+            "configuration_version": "1"
+          }
+          EOF
+          fi
 
       - name: Build Debug APK with Vulkan
         working-directory: android
